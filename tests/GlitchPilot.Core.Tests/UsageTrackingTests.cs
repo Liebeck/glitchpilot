@@ -491,6 +491,154 @@ public class UsageTrackingTests : IDisposable
         Assert.Equal(0.3446m, day.CopilotGrossUsd);
     }
 
+    // ── Agent Tasks API (measured AI credits per session) ──
+
+    // Shapes as returned by GitHub on 2026-11-30 (usage.amount in nano AI credits)
+    private const string AgentTasksList = """
+        {"tasks":[
+          {"id":"t-other","name":"Unrelated","state":"completed","created_at":"2026-11-17T03:00:00Z",
+           "artifacts":[{"provider":"github","type":"pull","data":{"id":111}}]},
+          {"id":"t-1","name":"Resolving antiforgery token decryption issue","state":"completed",
+           "html_url":"https://github.com/org/repo/tasks/t-1","created_at":"2026-11-17T04:00:00Z","updated_at":"2026-11-17T04:09:00Z",
+           "artifacts":[{"provider":"github","type":"pull","data":{"id":5350356082,"global_id":""}},
+                        {"provider":"github","type":"branch","data":{"head_ref":"copilot/gt-1873-fix","base_ref":"dev"}}]}
+        ]}
+        """;
+
+    private const string AgentTaskDetail = """
+        {"id":"t-1","name":"Resolving antiforgery token decryption issue","state":"completed",
+         "html_url":"https://github.com/org/repo/tasks/t-1","created_at":"2026-11-17T04:00:00Z","updated_at":"2026-11-17T04:09:00Z",
+         "artifacts":[{"provider":"github","type":"pull","data":{"id":5350356082,"global_id":""}}],
+         "sessions":[{"id":"s-1","task_id":"t-1","model":"sweagent-capi:gpt-6.1-terra","state":"completed","head_ref":"copilot/gt-1873-fix",
+                      "created_at":"2026-11-17T04:00:30Z","completed_at":"2026-11-17T04:08:42Z",
+                      "usage":{"type":"ai_credits","amount":51682902000}}]}
+        """;
+
+    private static CopilotUsageClient IssueClient(int agentTasksStatus = 200)
+    {
+        Environment.SetEnvironmentVariable("GITHUB_TOKEN", "test-token");
+        return new CopilotUsageClient(NullLogger<CopilotUsageClient>.Instance, new RouteHandler(path => path switch
+        {
+            _ when path.EndsWith("/issues/42/timeline") => (200, """
+                [{"event":"cross-referenced","source":{"issue":{"number":196,"pull_request":{},"user":{"login":"Copilot"},"repository":{"full_name":"org/repo"}}}}]
+                """),
+            _ when path.EndsWith("/pulls/196") => (200, """
+                {"id":5350356082,"number":196,"html_url":"https://github.com/org/repo/pull/196","state":"open","draft":false,"merged":false,
+                 "head":{"ref":"copilot/gt-1873-fix"},"user":{"login":"Copilot"}}
+                """),
+            _ when path.EndsWith("/actions/runs") => (200, """
+                {"workflow_runs":[{"id":9,"name":"Copilot coding agent","path":"dynamic/copilot-swe-agent/copilot","status":"completed",
+                  "conclusion":"success","run_started_at":"2026-11-17T04:00:20Z","updated_at":"2026-11-17T04:08:50Z","html_url":"https://x/9"}]}
+                """),
+            _ when path.EndsWith("/agents/repos/org/repo/tasks") => agentTasksStatus == 200
+                ? (200, AgentTasksList)
+                : (agentTasksStatus, """{"error_code":"forbidden","message":"forbidden: user does not have read access to the repository"}"""),
+            _ when path.EndsWith("/agents/repos/org/repo/tasks/t-1") => (200, AgentTaskDetail),
+            _ => (404, NotFoundBody),
+        }));
+    }
+
+    [Fact]
+    public async Task IssueUsage_ReadsMeasuredCreditsFromAgentTasks()
+    {
+        var usage = await IssueClient().GetIssueUsageAsync("org", "repo", 42);
+
+        Assert.Equal("completed", usage.Status);
+        Assert.Null(usage.AgentTasksError);
+        Assert.Equal(5350356082, Assert.Single(usage.PullRequests).Id);
+        var task = Assert.Single(usage.AgentTasks);              // the unrelated task is not matched
+        Assert.Equal("t-1", task.Id);
+        var session = Assert.Single(task.Sessions);
+        Assert.Equal("sweagent-capi:gpt-6.1-terra", session.Model);
+        Assert.Equal(8.2, session.DurationMinutes);
+        Assert.Equal(51.6829m, session.AiCredits);               // 51 682 902 000 nano credits
+        Assert.True(usage.HasMeasuredCost);
+        Assert.Equal(0.5168m, usage.MeasuredGrossUsd);
+    }
+
+    [Fact]
+    public async Task IssueUsage_AgentTasksForbidden_FallsBackToEstimate_WithoutBlockingTheReport()
+    {
+        var usage = await IssueClient(agentTasksStatus: 403).GetIssueUsageAsync("org", "repo", 42);
+
+        Assert.Equal("completed", usage.Status);                 // the session is still recognised as finished
+        Assert.Null(usage.Error);
+        Assert.Contains("Agent tasks: Read", usage.AgentTasksError);
+        Assert.Empty(usage.AgentTasks);
+        Assert.False(usage.HasMeasuredCost);
+    }
+
+    [Fact]
+    public void SessionStatus_ActiveAgentTask_IsRunning()
+    {
+        var usage = FakeCopilot.Completed(1, 5);
+        usage.AgentTasks.Add(new CopilotAgentTask { Id = "t", State = "in_progress" });
+
+        Assert.Equal("running", CopilotUsageClient.SessionStatus(usage));
+    }
+
+    [Fact]
+    public async Task Report_UsesMeasuredCost_AndEstimatesOnlyTheRest()
+    {
+        var s = Build(storageEnabled: true, now: null, ("1", "NRE"), ("2", "Timeout"));
+        await s.Triage.RunAsync();
+
+        // #100: measured 72.9 credits; #101: no agent task data → shares the rest of the run's agent cost
+        s.Copilot.Issues[100] = FakeCopilot.Completed(200, 8);
+        s.Copilot.Issues[100].AgentTasks.Add(FakeCopilot.AgentTask("sweagent-capi:gpt-6.1-sol", 72_919_931_000));
+        s.Copilot.Issues[101] = FakeCopilot.Completed(201, 6);
+        s.Copilot.Issues[101].AgentTasksError = "Agent Tasks API: 403";
+        s.Copilot.Billing = Day(Agent(200, 2m));
+        await s.Report.RunAsync();
+
+        var done = Assert.Single(s.Store.Completed);
+        var measured = done.Projects[0].Issues[0].Copilot!;
+        var estimated = done.Projects[0].Issues[1].Copilot!;
+        Assert.Equal("measured", measured.CostSource);
+        Assert.Equal(72.9199m, measured.MeasuredAiCredits);
+        Assert.Equal(0.7292m, measured.MeasuredGrossUsd);
+        Assert.Null(measured.EstimatedGrossUsd);
+        Assert.Equal("estimated", estimated.CostSource);
+        Assert.Equal(1.2708m, estimated.EstimatedGrossUsd);      // $2.00 during the run minus the measured $0.73
+
+        var (_, body) = Assert.Single(s.Mailer.Sent);
+        Assert.Contains("$0.73 (72.9 credits)", body);
+        Assert.Contains("≈ $1.27", body);
+        Assert.Contains("gpt-6.1-sol", body);
+        Assert.Contains("Cost without ≈ is measured", body);
+        Assert.Contains("Agent Tasks API: 403", body);
+    }
+
+    [Fact]
+    public async Task Report_AllMeasured_NeedsNoBilling()
+    {
+        var s = Build(storageEnabled: true, now: null, ("1", "NRE"));
+        await s.Triage.RunAsync();
+        s.Copilot.Issues[100] = FakeCopilot.Completed(200, 8);
+        s.Copilot.Issues[100].AgentTasks.Add(FakeCopilot.AgentTask("sweagent-capi:gpt-6.1-terra", 51_682_902_000));
+        s.Copilot.Billing = new CopilotBillingDay { Error = "billing down" };
+        await s.Report.RunAsync();
+
+        var done = Assert.Single(s.Store.Completed);
+        Assert.Equal("measured", done.CostBasis);
+        Assert.Equal(0.5168m, done.Projects[0].Issues[0].Copilot!.MeasuredGrossUsd);
+        var (_, body) = Assert.Single(s.Mailer.Sent);
+        Assert.Contains("$0.52 (51.7 credits)", body);
+    }
+
+    private sealed class RouteHandler(Func<string, (int Status, string Body)> route) : HttpMessageHandler
+    {
+        protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken ct)
+        {
+            var (status, body) = route(request.RequestUri!.AbsolutePath);
+            return Task.FromResult(new HttpResponseMessage((System.Net.HttpStatusCode)status)
+            {
+                RequestMessage = request,
+                Content = new StringContent(body),
+            });
+        }
+    }
+
     private sealed class StubHandler(Dictionary<string, (int Status, string Body)> responses) : HttpMessageHandler
     {
         protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken ct)
@@ -525,5 +673,25 @@ public class UsageTrackingTests : IDisposable
         Assert.Equal(new DateOnly(2026, 11, 23), back.Billing!.Day);
         Assert.Equal(12, back.Projects[0].Issues[0].Copilot!.TotalSessionMinutes);
         Assert.Equal("<p>", back.Emails![0].HtmlBody);
+    }
+
+    [Fact]
+    public void RunRecord_StoresMeasuredAgentSessions()
+    {
+        var copilot = FakeCopilot.Completed(6, 8);
+        copilot.AgentTasks.Add(FakeCopilot.AgentTask("sweagent-capi:gpt-6.1-sol", 72_919_931_000));
+        copilot.CostSource = "measured";
+        var run = new RunRecord { RunId = "r1", Projects = [new ProjectRunUsage { Slug = "app", Issues = [new FiledIssueUsage { Number = 5, Copilot = copilot }] }] };
+
+        var json = JsonSerializer.Serialize(run, BlobRunStore.Json);
+        var back = JsonSerializer.Deserialize<RunRecord>(json, BlobRunStore.Json)!.Projects[0].Issues[0].Copilot!;
+
+        Assert.Contains("\"agentTasks\"", json);
+        Assert.Contains("\"usageAmount\": 72919931000", json);
+        Assert.Contains("\"measuredAiCredits\": 72.9199", json);
+        Assert.Contains("\"measuredGrossUsd\": 0.7292", json);
+        Assert.Contains("\"costSource\": \"measured\"", json);
+        Assert.Equal("sweagent-capi:gpt-6.1-sol", back.AgentTasks[0].Sessions[0].Model);
+        Assert.Equal(0.7292m, back.MeasuredGrossUsd);
     }
 }

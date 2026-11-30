@@ -107,19 +107,22 @@ GlitchPilot records what the Copilot cloud agent costs for the issues it files (
 | Source | What | How exact |
 |--------|------|-----------|
 | **Copilot sessions** | Per filed issue: Copilot's PR, the agent's workflow runs (sessions), status and minutes | Exact (GitHub API) |
+| **Agent tasks** | Per filed issue: the Copilot agent task(s) of its PR with every session's model, duration and AI credits | Exact, **per session** (Agent Tasks API, public preview) |
 | **GitHub billing** | AI credits / USD per model and SKU for the UTC day of the run — at the start of the run, at report time, and the difference (*during this run*) — plus the previous day (final) | Exact, but **per day only** |
-| **Cost per issue** | The cloud-agent cost *during this run* split across the run's issues by session minutes | Estimate (upper bound if other agent sessions ran at the same time) |
+| **Cost per issue** | Measured from the agent sessions' AI credits; only if those are not available, the cloud-agent cost *during this run* split by session minutes (marked `≈` in the email) | Measured, or estimate (upper bound if other agent sessions ran at the same time) |
 
-GitHub does not report Copilot cost per session or per issue — only per day, model and SKU (`/users/{user}/settings/billing/ai_credit/usage`, falling back to `premium_request/usage` for legacy plans). So the triage run reads the day's totals **before** it files any issue, and the report reads them again once the Copilot sessions finished: the difference is what was used during the run, so usage from earlier that day no longer counts. With a single filed issue and no other agent sessions at the same time, that is the issue's cost. If the start snapshot is not usable (run crossed midnight UTC, or a billing call failed), the estimate falls back to the whole day (`costBasis`: `run` or `day`). Billing data can lag: usage that is booked late can still shift between the two snapshots, so each report also includes the previous day's final numbers.
+**Measured cost.** The Agent Tasks API (`/agents/repos/{owner}/{repo}/tasks`, public preview) lists the Copilot agent tasks of a repository — including the ones started by assigning an issue. GlitchPilot matches them to the issue's PR (by PR id or branch) and reads each session's `usage`: `amount` is in **nano AI credits** (÷ 10⁹; checked against the billing API), priced at $0.01 per credit. The session total includes helper models (e.g. Claude Haiku) the agent uses. This needs the fine-grained repository permission **Agent tasks: Read**; without it (or if a session reports no usage) the cost of that issue is estimated as below, and the email says why.
+
+**Estimate (fallback).** The billing API reports Copilot cost only per day, model and SKU (`/users/{user}/settings/billing/ai_credit/usage`, falling back to `premium_request/usage` for legacy plans). So the triage run reads the day's totals **before** it files any issue, and the report reads them again once the Copilot sessions finished: the difference is what was used during the run, so usage from earlier that day no longer counts. Measured issues are subtracted, the rest is split by session minutes. If the start snapshot is not usable (run crossed midnight UTC, or a billing call failed), the estimate falls back to the whole day (`costBasis`: `measured` if every issue was measured, otherwise `run` or `day`). Billing data can lag: usage that is booked late can still shift between the two snapshots, so each report also includes the previous day's final numbers.
 
 **Delayed email.** With usage storage configured, the triage run stores its emails as a *pending run* instead of sending them. `TriageReport` (Azure Function, every 15 min) or `--mode report` (CLI) checks the Copilot sessions and sends the emails — with a "Usage & cost" section — as soon as every filed issue has a finished Copilot session, at the latest after `REPORT_MAX_DELAY_MINUTES` (default 120). Runs without new issues are sent right away. Without storage, the email is sent immediately and has no usage section.
 
 **JSON.** Blob container `USAGE_CONTAINER` (default `glitchpilot-usage`):
 
 - `pending/{runId}.json` — waiting for Copilot (includes the rendered emails)
-- `runs/yyyy/MM/dd/{runId}.json` — final record: `projects[].issues[].copilot` (`pullRequests`, `sessions`, `totalSessionMinutes`, `estimatedGrossUsd`, `estimatedAiCredits`), `billingAtStart`, `billing`, `billingDuringRun`, `costBasis`, `billingPreviousDay`
+- `runs/yyyy/MM/dd/{runId}.json` — final record (`schemaVersion` 3): `projects[].issues[].copilot` (`pullRequests`, `sessions`, `totalSessionMinutes`, `agentTasks[].sessions[]` with `model`, `durationMinutes`, `usageType`, `usageAmount`, `aiCredits`; `measuredAiCredits`, `measuredGrossUsd`, `estimatedGrossUsd`, `estimatedAiCredits`, `costSource`, `agentTasksError`), `billingAtStart`, `billing`, `billingDuringRun`, `costBasis`, `billingPreviousDay`
 
-The billing endpoints cover **personal** Copilot plans. `GITHUB_TOKEN` needs billing access: fine-grained account permission **Plan: Read**, or the `user` scope on a classic PAT. Without it GitHub answers `404`, which the email shows as `n/a` with that hint. The cloud agent's credits appear under the SKU `Copilot Cloud Agent`. `tools/Test-CopilotBilling.ps1` checks a token outside the Function App. Every step of the cost tracking fails soft: whatever cannot be determined (sessions, billing, the estimate, the usage storage) shows as `n/a` with the reason, and the triage email is still sent.
+The billing endpoints cover **personal** Copilot plans. `GITHUB_TOKEN` needs billing access: fine-grained account permission **Plan: Read**, or the `user` scope on a classic PAT. Without it GitHub answers `404`, which the email shows as `n/a` with that hint. The cloud agent's credits appear under the SKU `Copilot Cloud Agent`. `tools/Test-CopilotBilling.ps1` and `tools/Test-CopilotAgentTasks.ps1` check a token outside the Function App. Every step of the cost tracking fails soft: whatever cannot be determined (sessions, billing, the estimate, the usage storage) shows as `n/a` with the reason, and the triage email is still sent.
 
 ---
 
@@ -150,7 +153,7 @@ The billing endpoints cover **personal** Copilot plans. `GITHUB_TOKEN` needs bil
 | `OPENAI_ENDPOINT` | yes | | Azure OpenAI endpoint (base URL only) |
 | `OPENAI_KEY` | yes | | Azure OpenAI API key |
 | `OPENAI_MODEL` | no | `gpt-4o` | Deployment name |
-| `GITHUB_TOKEN` | yes | | Fine-grained PAT (repository: Issues, Pull requests, Actions, Contents read/write, Metadata read; account: Plan read) or classic PAT with `repo` + `user` scopes |
+| `GITHUB_TOKEN` | yes | | Fine-grained PAT (repository: Issues, Pull requests, Actions, Contents read/write, Agent tasks read, Metadata read; account: Plan read) or classic PAT with `repo` + `user` scopes (the Agent Tasks API documents only fine-grained tokens — with a classic PAT the cost is estimated) |
 | `GITHUB_LABELS` | no | `glitchpilot` | Comma-separated base labels |
 | `GITHUB_AGENT_LABEL` | no | | Label for Copilot-assigned issues |
 | `GITHUB_ASSIGN_TO` | no | | Username to assign issues to |

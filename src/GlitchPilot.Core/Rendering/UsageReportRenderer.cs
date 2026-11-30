@@ -49,7 +49,7 @@ public static class UsageReportRenderer
                     <th style="padding:4px 6px;font-weight:600;">Copilot</th>
                     <th style="padding:4px 6px;font-weight:600;text-align:right;">Sessions</th>
                     <th style="padding:4px 6px;font-weight:600;text-align:right;">Minutes</th>
-                    <th style="padding:4px 6px;font-weight:600;text-align:right;">≈ Cost</th>
+                    <th style="padding:4px 6px;font-weight:600;text-align:right;">Cost</th>
                   </tr>
                 """);
             foreach (var i in issues)
@@ -59,24 +59,38 @@ public static class UsageReportRenderer
                 var status = c is null ? "—"
                     : pr is null ? Esc(c.Status)
                     : $"<a href=\"{Esc(pr.Url)}\" style=\"color:#3b82f6;text-decoration:none;\">PR #{pr.Number}</a> · {Esc(c.Status)}";
+                var models = c?.AgentTasks.SelectMany(t => t.Sessions).Select(s => ShortModel(s.Model)).OfType<string>().Distinct().ToList() ?? [];
+                if (models.Count > 0) status += $" · <span style=\"color:#94a3b8;\">{Esc(string.Join(", ", models))}</span>";
                 if (c?.Error is not null) status += " &#9888;";
-                var cost = c?.EstimatedGrossUsd is { } usd
-                    ? $"${usd.ToString("0.00", Inv)}" + (c.EstimatedAiCredits is { } cr ? $" ({cr.ToString("0.#", Inv)} cr)" : "")
+
+                var agentSessions = c?.AgentTasks.SelectMany(t => t.Sessions).ToList() ?? [];
+                var sessions = agentSessions.Count > 0 ? agentSessions.Count : c?.Sessions.Count ?? 0;
+                var minutes = agentSessions.Any(s => s.DurationMinutes is not null)
+                    ? agentSessions.Sum(s => s.DurationMinutes ?? 0) : c?.TotalSessionMinutes ?? 0;
+                var cost = c?.CostUsd is { } usd
+                    ? (c.HasMeasuredCost ? "" : "≈ ") + $"${usd.ToString("0.00", Inv)}"
+                      + (c.CostAiCredits is { } cr ? $" ({cr.ToString("0.#", Inv)} credits)" : "")
                     : "n/a";
                 sb.Append($"""
                       <tr style="border-top:1px solid #e2e8f0;">
                         <td style="padding:4px 6px;"><a href="{Esc(i.Url)}" style="color:#3b82f6;text-decoration:none;">#{i.Number}</a></td>
                         <td style="padding:4px 6px;">{status}</td>
-                        <td style="padding:4px 6px;text-align:right;">{c?.Sessions.Count ?? 0}</td>
-                        <td style="padding:4px 6px;text-align:right;">{(c?.TotalSessionMinutes ?? 0).ToString("0.0", Inv)}</td>
+                        <td style="padding:4px 6px;text-align:right;">{sessions}</td>
+                        <td style="padding:4px 6px;text-align:right;">{minutes.ToString("0.0", Inv)}</td>
                         <td style="padding:4px 6px;text-align:right;">{cost}</td>
                       </tr>
                     """);
             }
             sb.Append("</table>");
-            sb.Append(Note(run.CostBasis == "run"
-                ? "Minutes are measured from the Copilot agent's workflow runs. GitHub bills AI credits per day, not per session — the cost column splits the cloud-agent credits used during this run (day total now minus day total at the start) by session minutes. Other agent sessions running at the same time are included."
-                : "Minutes are measured from the Copilot agent's workflow runs. GitHub bills AI credits per day, not per session — the cost column splits the day's cloud-agent credits by session minutes (upper bound if other agent sessions ran that day; no usable snapshot from the start of the run)."));
+
+            if (issues.Any(i => i.Copilot?.HasMeasuredCost == true))
+                sb.Append(Note("Cost without ≈ is measured: GitHub reports the AI credits of every Copilot agent session (Agent Tasks API), at $0.01 per credit."));
+            if (issues.Any(i => i.Copilot is { HasMeasuredCost: false, EstimatedGrossUsd: not null }))
+                sb.Append(Note(run.CostBasis == "day"
+                    ? "≈ = estimate: the day's cloud-agent credits split by session minutes (upper bound if other agent sessions ran that day; no usable snapshot from the start of the run)."
+                    : "≈ = estimate: the cloud-agent credits used during this run (day total now minus day total at the start, minus measured sessions) split by session minutes. Other agent sessions running at the same time are included."));
+            foreach (var tasksError in issues.Select(i => i.Copilot?.AgentTasksError).OfType<string>().Distinct())
+                sb.Append(Section("Exact cost per session", $"n/a <span style=\"color:#dc2626;\">&#9888; {Esc(tasksError)}</span>"));
         }
 
         if (run.UsageError is { } error)
@@ -114,6 +128,10 @@ public static class UsageReportRenderer
         var breakdown = string.Join(", ", models);
         return breakdown.Length == 0 ? line : $"{line}<br><span style=\"color:#94a3b8;\">{breakdown}</span>";
     }
+
+    /// <summary>"sweagent-capi:gpt-6.1-sol" → "gpt-6.1-sol".</summary>
+    private static string? ShortModel(string? model) =>
+        string.IsNullOrWhiteSpace(model) ? null : model[(model.LastIndexOf(':') + 1)..];
 
     private static string Section(string label, string value) => $"""
         <div style="font-size:12px;color:#475569;margin:6px 0;line-height:1.5;">

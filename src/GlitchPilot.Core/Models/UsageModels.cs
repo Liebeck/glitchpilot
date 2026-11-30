@@ -8,7 +8,7 @@ namespace GlitchPilot.Core.Models;
 /// </summary>
 public sealed class RunRecord
 {
-    public int SchemaVersion { get; set; } = 2;
+    public int SchemaVersion { get; set; } = 3;
     public string RunId { get; set; } = "";
     public DateTimeOffset StartedAt { get; set; }
     /// <summary>When all issues of the run were filed (the Copilot sessions start around this time).</summary>
@@ -82,19 +82,79 @@ public sealed class CopilotIssueUsage
     public List<CopilotSession> Sessions { get; set; } = [];
     public double TotalSessionMinutes => Math.Round(Sessions.Sum(s => s.DurationMinutes ?? 0), 2);
 
+    /// <summary>Copilot agent tasks of the issue's PR(s) with their sessions and measured AI credits (Agent Tasks API).</summary>
+    public List<CopilotAgentTask> AgentTasks { get; set; } = [];
+    /// <summary>Why the agent tasks could not be read (e.g. the token lacks "Agent tasks: Read"); the cost is then estimated.</summary>
+    public string? AgentTasksError { get; set; }
+
+    [JsonIgnore] private IEnumerable<CopilotAgentSession> AgentSessions => AgentTasks.SelectMany(t => t.Sessions);
+
+    /// <summary>True if every agent session reported its AI credits — the cost is then measured, not estimated.</summary>
+    public bool HasMeasuredCost => AgentSessions.Any() && AgentSessions.All(s => s.AiCredits is not null);
+    /// <summary>AI credits of all agent sessions, as reported by GitHub per session (null unless <see cref="HasMeasuredCost"/>).</summary>
+    public decimal? MeasuredAiCredits => HasMeasuredCost ? AgentSessions.Sum(s => s.AiCredits!.Value) : null;
+    public decimal? MeasuredGrossUsd => MeasuredAiCredits is { } credits ? Math.Round(credits * CopilotAgentSession.UsdPerAiCredit, 4) : null;
+
     /// <summary>
     /// Share of the cloud-agent AI-credit cost used during the run (or, if not available, the whole day),
-    /// split by session minutes over the GlitchPilot sessions of the run. An estimate: GitHub does not
-    /// report cost per session.
+    /// split by session minutes over the GlitchPilot sessions of the run. Only for issues without
+    /// <see cref="HasMeasuredCost"/>; an upper bound if other agent sessions ran at the same time.
     /// </summary>
     public decimal? EstimatedGrossUsd { get; set; }
     public decimal? EstimatedAiCredits { get; set; }
+    /// <summary>"measured" (agent sessions), "estimated" (billing split by minutes), or null (unknown).</summary>
+    public string? CostSource { get; set; }
+
+    /// <summary>The cost shown in the email: measured if available, otherwise the estimate.</summary>
+    [JsonIgnore] public decimal? CostUsd => HasMeasuredCost ? MeasuredGrossUsd : EstimatedGrossUsd;
+    [JsonIgnore] public decimal? CostAiCredits => HasMeasuredCost ? MeasuredAiCredits : EstimatedAiCredits;
 
     [JsonIgnore] public bool IsFinished => Status is "completed" or "error";
 }
 
+/// <summary>A Copilot cloud agent task (Agent Tasks API) — one per PR, with one session per run of the agent.</summary>
+public sealed class CopilotAgentTask
+{
+    public string Id { get; set; } = "";
+    public string? Name { get; set; }
+    /// <summary>queued, in_progress, completed, failed, idle, waiting_for_user, timed_out or cancelled.</summary>
+    public string State { get; set; } = "";
+    public string? Url { get; set; }
+    public DateTimeOffset? CreatedAt { get; set; }
+    public DateTimeOffset? UpdatedAt { get; set; }
+    /// <summary>Database id of the task's pull request (not the PR number).</summary>
+    public long? PullRequestId { get; set; }
+    public string? HeadBranch { get; set; }
+    public List<CopilotAgentSession> Sessions { get; set; } = [];
+
+    [JsonIgnore] public bool IsActive => State is "queued" or "in_progress";
+}
+
+public sealed class CopilotAgentSession
+{
+    /// <summary>Price of one AI credit (the billing API reports pricePerUnit 0.01 for Copilot AI credits).</summary>
+    public const decimal UsdPerAiCredit = 0.01m;
+    /// <summary>The Agent Tasks API reports usage.amount in nano AI credits (verified against the billing API, 2026-11).</summary>
+    public const decimal NanoPerAiCredit = 1_000_000_000m;
+
+    public string Id { get; set; } = "";
+    public string? Model { get; set; }
+    public string State { get; set; } = "";
+    public DateTimeOffset? CreatedAt { get; set; }
+    public DateTimeOffset? CompletedAt { get; set; }
+    public double? DurationMinutes { get; set; }
+    /// <summary>ai_credits or premium_requests; null if GitHub reported no usage for the session.</summary>
+    public string? UsageType { get; set; }
+    /// <summary>usage.amount as reported by GitHub (nano AI credits for ai_credits).</summary>
+    public double? UsageAmount { get; set; }
+    public decimal? AiCredits { get; set; }
+    public string? Error { get; set; }
+}
+
 public sealed class CopilotPullRequest
 {
+    /// <summary>Database id (matches <see cref="CopilotAgentTask.PullRequestId"/>).</summary>
+    public long Id { get; set; }
     public int Number { get; set; }
     public string Url { get; set; } = "";
     public string State { get; set; } = "";

@@ -113,6 +113,7 @@ public sealed class ReportPipeline
             {
                 issue.Copilot!.EstimatedGrossUsd = null;
                 issue.Copilot.EstimatedAiCredits = null;
+                issue.Copilot.CostSource = issue.Copilot.HasMeasuredCost ? "measured" : null;
             }
         }
         run.ReportedAt = _now();
@@ -196,26 +197,42 @@ public sealed class ReportPipeline
     }
 
     /// <summary>
-    /// Splits the cloud-agent cost used during the run (report snapshot of the day minus start snapshot)
-    /// across the run's issues by session minutes; falls back to the whole day if the snapshots are not
-    /// comparable. Upper bound: agent sessions not started by GlitchPilot that ran at the same time
-    /// (or, with the fallback, earlier that day) are attributed to these issues too.
+    /// Issues whose agent sessions report their AI credits (Agent Tasks API) get that measured cost.
+    /// The rest share what is left of the cloud-agent cost used during the run (report snapshot of the day
+    /// minus start snapshot, minus the measured issues) by session minutes; falls back to the whole day if
+    /// the snapshots are not comparable. The estimate is an upper bound: agent sessions not started by
+    /// GlitchPilot that ran at the same time (or, with the fallback, earlier that day) count too.
     /// </summary>
     internal static void EstimateIssueCosts(RunRecord run)
     {
+        var issues = run.Projects.SelectMany(p => p.Issues).Select(i => i.Copilot).OfType<CopilotIssueUsage>().ToList();
+        foreach (var c in issues)
+        {
+            c.CostSource = c.HasMeasuredCost ? "measured" : null;
+            c.EstimatedGrossUsd = null;
+            c.EstimatedAiCredits = null;
+        }
+
+        var estimate = issues.Where(c => !c.HasMeasuredCost).ToList();
         var day = run.Billing is { Error: null } ok ? ok : null;
         var billing = run.BillingDuringRun ?? day;
-        run.CostBasis = run.BillingDuringRun is not null ? "run" : day is not null ? "day" : null;
+        run.CostBasis = estimate.Count == 0 ? (issues.Count > 0 ? "measured" : null)
+            : run.BillingDuringRun is not null ? "run" : day is not null ? "day" : null;
 
-        var issues = run.Projects.SelectMany(p => p.Issues).Where(i => i.Copilot is not null).ToList();
-        var totalMinutes = issues.Sum(i => i.Copilot!.TotalSessionMinutes);
-        if (billing is null || totalMinutes <= 0 || billing.AgentGrossUsd <= 0) return;
+        var totalMinutes = estimate.Sum(c => c.TotalSessionMinutes);
+        if (billing is null || totalMinutes <= 0) return;
 
-        foreach (var issue in issues)
+        var measured = issues.Where(c => c.HasMeasuredCost).ToList();
+        var usd = Math.Max(0, billing.AgentGrossUsd - measured.Sum(c => c.MeasuredGrossUsd ?? 0));
+        var credits = Math.Max(0, billing.AgentGrossQuantity - measured.Sum(c => c.MeasuredAiCredits ?? 0));
+        if (usd <= 0) return;
+
+        foreach (var c in estimate)
         {
-            var share = (decimal)(issue.Copilot!.TotalSessionMinutes / totalMinutes);
-            issue.Copilot.EstimatedGrossUsd = Math.Round(billing.AgentGrossUsd * share, 4);
-            issue.Copilot.EstimatedAiCredits = Math.Round(billing.AgentGrossQuantity * share, 2);
+            var share = (decimal)(c.TotalSessionMinutes / totalMinutes);
+            c.EstimatedGrossUsd = Math.Round(usd * share, 4);
+            c.EstimatedAiCredits = Math.Round(credits * share, 2);
+            c.CostSource = "estimated";
         }
     }
 }

@@ -209,4 +209,20 @@ internal sealed class FakeCopilot : ICopilotUsageClient
         PullRequests = [new CopilotPullRequest { Number = pr, Url = $"https://github.com/org/repo/pull/{pr}", State = "open" }],
         Sessions = minutes.Select((m, i) => new CopilotSession { WorkflowRunId = i + 1, Status = "completed", DurationMinutes = m }).ToList(),
     };
+
+    /// <summary>A completed agent task with one session that reported <paramref name="nanoCredits"/>.</summary>
+    public static CopilotAgentTask AgentTask(string model, long nanoCredits) => new()
+    {
+        Id = $"t-{nanoCredits}",
+        State = "completed",
+        Sessions =
+        [
+            new CopilotAgentSession
+            {
+                Id = $"s-{nanoCredits}", Model = model, State = "completed", DurationMinutes = 8,
+                UsageType = "ai_credits", UsageAmount = nanoCredits,
+                AiCredits = Math.Round(nanoCredits / CopilotAgentSession.NanoPerAiCredit, 4),
+            },
+        ],
+    };
 }
