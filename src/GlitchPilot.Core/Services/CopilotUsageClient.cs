@@ -67,10 +67,21 @@ public sealed class CopilotUsageClient : ICopilotUsageClient
                     Author = Str(p, "user", "login"),
                 });
 
-                if (branch.Length == 0) continue;
-                using var runs = await GetJsonAsync(
-                    $"repos/{owner}/{repo}/actions/runs?branch={Uri.EscapeDataString(branch)}&per_page=100", ct: ct);
-                usage.Sessions.AddRange(AgentSessions(runs.RootElement));
+                if (branch.Length == 0 || usage.WorkflowRunsError is not null) continue;
+                try
+                {
+                    using var runs = await GetJsonAsync(
+                        $"repos/{owner}/{repo}/actions/runs?branch={Uri.EscapeDataString(branch)}&per_page=100", ct: ct);
+                    usage.Sessions.AddRange(AgentSessions(runs.RootElement));
+                }
+                catch (Exception ex) when (!ct.IsCancellationRequested)
+                {
+                    // Session minutes are optional (the agent tasks carry their own): keep going without them
+                    _log.LogWarning(ex, "Could not read the workflow runs of {Owner}/{Repo} branch {Branch}", owner, repo, branch);
+                    usage.WorkflowRunsError = ex is HttpRequestException { StatusCode: HttpStatusCode.Forbidden or HttpStatusCode.NotFound or HttpStatusCode.Unauthorized }
+                        ? $"Actions API: {ex.Message} — GITHUB_TOKEN needs the repository permission \"Actions: Read\" (fine-grained PAT)"
+                        : $"Actions API: {ex.Message}";
+                }
             }
 
             if (usage.PullRequests.Count > 0)

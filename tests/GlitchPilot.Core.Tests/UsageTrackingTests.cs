@@ -514,7 +514,7 @@ public class UsageTrackingTests : IDisposable
                       "usage":{"type":"ai_credits","amount":51682902000}}]}
         """;
 
-    private static CopilotUsageClient IssueClient(int agentTasksStatus = 200)
+    private static CopilotUsageClient IssueClient(int agentTasksStatus = 200, int runsStatus = 200)
     {
         Environment.SetEnvironmentVariable("GITHUB_TOKEN", "test-token");
         return new CopilotUsageClient(NullLogger<CopilotUsageClient>.Instance, new RouteHandler(path => path switch
@@ -526,6 +526,8 @@ public class UsageTrackingTests : IDisposable
                 {"id":5350356082,"number":196,"html_url":"https://github.com/org/repo/pull/196","state":"open","draft":false,"merged":false,
                  "head":{"ref":"copilot/gt-1873-fix"},"user":{"login":"Copilot"}}
                 """),
+            _ when path.EndsWith("/actions/runs") && runsStatus != 200 => (runsStatus,
+                """{"message":"Resource not accessible by personal access token","status":"403"}"""),
             _ when path.EndsWith("/actions/runs") => (200, """
                 {"workflow_runs":[{"id":9,"name":"Copilot coding agent","path":"dynamic/copilot-swe-agent/copilot","status":"completed",
                   "conclusion":"success","run_started_at":"2026-11-17T04:00:20Z","updated_at":"2026-11-17T04:08:50Z","html_url":"https://x/9"}]}
@@ -566,6 +568,20 @@ public class UsageTrackingTests : IDisposable
         Assert.Contains("Agent tasks: Read", usage.AgentTasksError);
         Assert.Empty(usage.AgentTasks);
         Assert.False(usage.HasMeasuredCost);
+    }
+
+    [Fact]
+    public async Task IssueUsage_ActionsForbidden_StillReadsMeasuredCreditsFromAgentTasks()
+    {
+        var usage = await IssueClient(runsStatus: 403).GetIssueUsageAsync("org", "repo", 42);
+
+        Assert.Equal("completed", usage.Status);                 // the finished agent task decides
+        Assert.Null(usage.Error);
+        Assert.Contains("Actions: Read", usage.WorkflowRunsError);
+        Assert.Empty(usage.Sessions);
+        Assert.True(usage.HasMeasuredCost);
+        Assert.Equal(51.6829m, usage.MeasuredAiCredits);
+        Assert.Equal(8.2, usage.TotalSessionMinutes);            // minutes from the agent session
     }
 
     [Fact]

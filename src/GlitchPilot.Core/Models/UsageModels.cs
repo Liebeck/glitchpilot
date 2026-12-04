@@ -80,7 +80,12 @@ public sealed class CopilotIssueUsage
     public string? Error { get; set; }
     public List<CopilotPullRequest> PullRequests { get; set; } = [];
     public List<CopilotSession> Sessions { get; set; } = [];
-    public double TotalSessionMinutes => Math.Round(Sessions.Sum(s => s.DurationMinutes ?? 0), 2);
+    /// <summary>Why the agent's workflow runs could not be read (e.g. the token lacks "Actions: Read").</summary>
+    public string? WorkflowRunsError { get; set; }
+    /// <summary>Minutes of the agent's workflow runs; falls back to the agent task sessions if there are none.</summary>
+    public double TotalSessionMinutes => Math.Round(Sessions.Count > 0
+        ? Sessions.Sum(s => s.DurationMinutes ?? 0)
+        : AgentSessions.Sum(s => s.DurationMinutes ?? 0), 2);
 
     /// <summary>Copilot agent tasks of the issue's PR(s) with their sessions and measured AI credits (Agent Tasks API).</summary>
     public List<CopilotAgentTask> AgentTasks { get; set; } = [];

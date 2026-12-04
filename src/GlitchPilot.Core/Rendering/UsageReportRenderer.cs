@@ -61,7 +61,7 @@ public static class UsageReportRenderer
                     : $"<a href=\"{Esc(pr.Url)}\" style=\"color:#3b82f6;text-decoration:none;\">PR #{pr.Number}</a> · {Esc(c.Status)}";
                 var models = c?.AgentTasks.SelectMany(t => t.Sessions).Select(s => ShortModel(s.Model)).OfType<string>().Distinct().ToList() ?? [];
                 if (models.Count > 0) status += $" · <span style=\"color:#94a3b8;\">{Esc(string.Join(", ", models))}</span>";
-                if (c?.Error is not null) status += " &#9888;";
+                if (c?.Error is not null || c?.WorkflowRunsError is not null) status += " &#9888;";
 
                 var agentSessions = c?.AgentTasks.SelectMany(t => t.Sessions).ToList() ?? [];
                 var sessions = agentSessions.Count > 0 ? agentSessions.Count : c?.Sessions.Count ?? 0;
@@ -91,6 +91,10 @@ public static class UsageReportRenderer
                     : "≈ = estimate: the cloud-agent credits used during this run (day total now minus day total at the start, minus measured sessions) split by session minutes. Other agent sessions running at the same time are included."));
             foreach (var tasksError in issues.Select(i => i.Copilot?.AgentTasksError).OfType<string>().Distinct())
                 sb.Append(Section("Exact cost per session", $"n/a <span style=\"color:#dc2626;\">&#9888; {Esc(tasksError)}</span>"));
+            foreach (var runsError in issues.Select(i => i.Copilot?.WorkflowRunsError).OfType<string>().Distinct())
+                sb.Append(Section("Session minutes", $"n/a <span style=\"color:#dc2626;\">&#9888; {Esc(runsError)}</span>"));
+            foreach (var i in issues.Where(i => i.Copilot?.Error is not null))
+                sb.Append(Section($"Copilot activity #{i.Number}", $"n/a <span style=\"color:#dc2626;\">&#9888; {Esc(i.Copilot!.Error!)}</span>"));
         }
 
         if (run.UsageError is { } error)
