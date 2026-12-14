@@ -80,6 +80,8 @@ public static class EnvironmentConfig
     public static string UsageContainer     => Read("USAGE_CONTAINER") ?? "glitchpilot-usage";
     /// <summary>The triage email is sent once all Copilot sessions finished, at the latest after this many minutes.</summary>
     public static int ReportMaxDelayMinutes => ReadNonNegativeInt("REPORT_MAX_DELAY_MINUTES", 120);
+    /// <summary>An email the SMTP server rejected is retried by the report timer (every 15 min) for this many hours.</summary>
+    public static int MailRetryHours => ReadNonNegativeInt("MAIL_RETRY_HOURS", 24);
 
     // ── General ────────────────────────────────────────────
     public static int LookbackHours         => int.Parse(Read("LOOKBACK_HOURS") ?? "24");

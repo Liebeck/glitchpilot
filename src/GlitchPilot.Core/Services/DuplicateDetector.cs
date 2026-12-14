@@ -81,7 +81,9 @@ public sealed partial class DuplicateDetector : IDuplicateDetector
         try
         {
             var prompt = BuildGroupingPrompt(outcomes);
-            var raw = await _chat.CompleteAsync(GroupingInstruction, prompt, ct);
+            string raw;
+            using (AiCallLog.Purpose($"group duplicates ({outcomes.Count} errors)"))
+                raw = await _chat.CompleteAsync(GroupingInstruction, prompt, ct);
             var groups = ParseGroups(raw, outcomes);
 
             foreach (var g in groups.Where(g => g.Members.Count > 1))
@@ -157,7 +159,9 @@ public sealed partial class DuplicateDetector : IDuplicateDetector
         try
         {
             var prompt = BuildMatchingPrompt(outcomes, existing);
-            var raw = await _chat.CompleteAsync(MatchingInstruction, prompt, ct);
+            string raw;
+            using (AiCallLog.Purpose($"match open work ({outcomes.Count} errors, {existing.Count} items)"))
+                raw = await _chat.CompleteAsync(MatchingInstruction, prompt, ct);
             var matches = ParseMatches(raw, outcomes, existing);
 
             foreach (var (id, m) in matches)

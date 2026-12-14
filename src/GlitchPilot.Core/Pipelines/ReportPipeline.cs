@@ -81,6 +81,14 @@ public sealed class ReportPipeline
     /// </summary>
     public async Task<bool> TryReportAsync(RunRecord run, bool force = false, CancellationToken ct = default)
     {
+        // Already reported: only emails the SMTP server rejected are left to send
+        if (run.ReportedAt is not null)
+        {
+            await SendEmailsAsync(run, ct);
+            await FinishAsync(run, ct);
+            return true;
+        }
+
         var issues = run.Projects.SelectMany(p => p.Issues.Select(i => (Project: p, Issue: i))).ToList();
         foreach (var (project, issue) in issues)
             issue.Copilot = await ReadIssueUsageAsync(project, issue.Number, ct);
@@ -119,6 +127,45 @@ public sealed class ReportPipeline
         run.ReportedAt = _now();
 
         await SendEmailsAsync(run, ct);
+        if (!await FinishAsync(run, ct)) return true;
+
+        _log.LogInformation("Run {RunId} reported — {Issues} issue(s), {Minutes:0.0} Copilot minute(s), cost basis {Basis}, Copilot day so far {Gross}",
+            run.RunId, issues.Count, issues.Sum(i => i.Issue.Copilot!.TotalSessionMinutes), run.CostBasis ?? "n/a",
+            run.Billing.Error is null ? $"${run.Billing.CopilotGrossUsd:0.00}" : "n/a");
+        return true;
+    }
+
+    /// <summary>
+    /// Completes the run, or keeps it pending while an email is unsent and MAIL_RETRY_HOURS are not over:
+    /// the report timer then retries it. Returns false while the run stays pending for a retry.
+    /// </summary>
+    private async Task<bool> FinishAsync(RunRecord run, CancellationToken ct)
+    {
+        var unsent = run.Emails?.Where(e => !e.Sent).ToList() ?? [];
+        var retryUntil = (run.ReportedAt ?? _now()).AddHours(EnvironmentConfig.MailRetryHours);
+        if (unsent.Count > 0 && _now() < retryUntil)
+        {
+            _log.LogWarning("Run {RunId}: {Count} email(s) not sent yet — retrying every 15 min until {Until:yyyy-MM-dd HH:mm} UTC",
+                run.RunId, unsent.Count, retryUntil);
+            try
+            {
+                await _store.SavePendingAsync(run, ct);
+            }
+            catch (Exception ex) when (!ct.IsCancellationRequested)
+            {
+                _log.LogError(ex, "Run {RunId}: could not keep the run for the email retry", run.RunId);
+            }
+            return false;
+        }
+        foreach (var email in unsent)
+            _log.LogError("Run {RunId}: giving up on email {Subject} after {Attempts} attempt(s) — last error: {Error}",
+                run.RunId, email.Subject, email.Attempts, email.LastError);
+
+        run.EmailDeliveries = run.Emails?.Select(e => new EmailDelivery
+        {
+            ProjectSlug = e.ProjectSlug, Subject = e.Subject, Sent = e.Sent, Attempts = e.Attempts,
+            SentAt = e.SentAt, LastError = e.LastError,
+        }).ToList();
 
         try
         {
@@ -134,10 +181,6 @@ public sealed class ReportPipeline
                 _log.LogError(inner, "Run {RunId}: could not update the pending run either", run.RunId);
             }
         }
-
-        _log.LogInformation("Run {RunId} reported — {Issues} issue(s), {Minutes:0.0} Copilot minute(s), cost basis {Basis}, Copilot day so far {Gross}",
-            run.RunId, issues.Count, issues.Sum(i => i.Issue.Copilot!.TotalSessionMinutes), run.CostBasis ?? "n/a",
-            run.Billing.Error is null ? $"${run.Billing.CopilotGrossUsd:0.00}" : "n/a");
         return true;
     }
 
@@ -184,14 +227,18 @@ public sealed class ReportPipeline
                 body = email.HtmlBody.Replace(TriageReportRenderer.UsagePlaceholder, UsageReportRenderer.Unavailable(ex.Message));
             }
 
+            email.Attempts++;
             try
             {
                 await _mailer.DeliverAsync(email.Subject, body, ct);
                 email.Sent = true;
+                email.SentAt = _now();
+                email.LastError = null;
             }
             catch (Exception ex) when (!ct.IsCancellationRequested)
             {
-                _log.LogError(ex, "Failed to send email for project {Slug}", email.ProjectSlug);
+                email.LastError = $"{ex.GetType().Name}: {ex.Message}";
+                _log.LogError(ex, "Failed to send email for project {Slug} (attempt {Attempt})", email.ProjectSlug, email.Attempts);
             }
         }
     }

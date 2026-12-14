@@ -117,10 +117,12 @@ GlitchPilot records what the Copilot cloud agent costs for the issues it files (
 
 **Delayed email.** With usage storage configured, the triage run stores its emails as a *pending run* instead of sending them. `TriageReport` (Azure Function, every 15 min) or `--mode report` (CLI) checks the Copilot sessions and sends the emails — with a "Usage & cost" section — as soon as every filed issue has a finished Copilot session, at the latest after `REPORT_MAX_DELAY_MINUTES` (default 120). Runs without new issues are sent right away. Without storage, the email is sent immediately and has no usage section.
 
+**Email retry.** If the SMTP server rejects an email, the run stays pending and `TriageReport` tries again every 15 minutes for `MAIL_RETRY_HOURS` (default 24). The final record lists each email under `emailDeliveries` (`sent`, `attempts`, `sentAt`, `lastError`). Without usage storage there is no retry.
+
 **JSON.** Blob container `USAGE_CONTAINER` (default `glitchpilot-usage`):
 
 - `pending/{runId}.json` — waiting for Copilot (includes the rendered emails)
-- `runs/yyyy/MM/dd/{runId}.json` — final record (`schemaVersion` 3): `projects[].issues[].copilot` (`pullRequests`, `sessions`, `totalSessionMinutes`, `agentTasks[].sessions[]` with `model`, `durationMinutes`, `usageType`, `usageAmount`, `aiCredits`; `measuredAiCredits`, `measuredGrossUsd`, `estimatedGrossUsd`, `estimatedAiCredits`, `costSource`, `agentTasksError`), `billingAtStart`, `billing`, `billingDuringRun`, `costBasis`, `billingPreviousDay`
+- `runs/yyyy/MM/dd/{runId}.json` — final record (`schemaVersion` 4): `appVersion` (assembly version with the commit), `warnings` (e.g. GlitchTip not readable, classification failed), `aiCalls[]` (every Azure OpenAI call: `purpose`, `model`, `inputTokens`, `outputTokens`, `reasoningTokens`, `durationMs`, `finishReason`, `response` up to 8000 characters, `error`), `projects[].errors[]` (the decision for every error, also the dismissed ones: GlitchTip title, source, occurrences, first/last seen, release, `requiresAction`, `priority`, `errorType`, `explanation`, `classificationError`, `outcome` = filed / dismissed / merged / known / failed, issue number, merge or duplicate reason), `projects[].fetchError`, `emailDeliveries`, `projects[].issues[].copilot` (`pullRequests`, `sessions`, `totalSessionMinutes`, `agentTasks[].sessions[]` with `model`, `durationMinutes`, `usageType`, `usageAmount`, `aiCredits`; `measuredAiCredits`, `measuredGrossUsd`, `estimatedGrossUsd`, `estimatedAiCredits`, `costSource`, `agentTasksError`), `billingAtStart`, `billing`, `billingDuringRun`, `costBasis`, `billingPreviousDay`
 
 The billing endpoints cover **personal** Copilot plans. `GITHUB_TOKEN` needs billing access: fine-grained account permission **Plan: Read**, or the `user` scope on a classic PAT. Without it GitHub answers `404`, which the email shows as `n/a` with that hint. The cloud agent's credits appear under the SKU `Copilot Cloud Agent`. `tools/Test-CopilotBilling.ps1` and `tools/Test-CopilotAgentTasks.ps1` check a token outside the Function App. Every step of the cost tracking fails soft: whatever cannot be determined (sessions, billing, the estimate, the usage storage) shows as `n/a` with the reason, and the triage email is still sent.
 
@@ -139,6 +141,7 @@ The billing endpoints cover **personal** Copilot plans. `GITHUB_TOKEN` needs bil
 
 - **Triage summary** (per project): Actionable issues with priority badges, OpenAI summaries, and GitHub issue links. Merged duplicates are listed below their primary issue. Errors matched to open GitHub work appear under "Already Known". Dismissed issues shown separately — transient ones with a "Create GitHub issue anyway" button when `FILE_ISSUE_URL` is set. Footer with filter settings.
 - **All clear** (per project): Green checkmark, no issues need attention.
+- **GlitchTip could not be read** (per project): Sent instead of "All clear" when the error list could not be fetched, with the error message.
 - Timestamps use local time (`DateTimeOffset.Now`)
 
 ---
@@ -179,6 +182,7 @@ The billing endpoints cover **personal** Copilot plans. `GITHUB_TOKEN` needs bil
 | `USAGE_STORAGE_CONNECTION` | no | `AzureWebJobsStorage` | Blob Storage connection string for run records / usage JSON |
 | `USAGE_CONTAINER` | no | `glitchpilot-usage` | Blob container name |
 | `REPORT_MAX_DELAY_MINUTES` | no | `120` | Send the triage email at the latest this long after filing, even if Copilot is not done |
+| `MAIL_RETRY_HOURS` | no | `24` | Retry an email the SMTP server rejected every 15 minutes for this many hours (needs usage storage) |
 | `TRIAGE_SCHEDULE` | no | `0 0 5 * * *` | Cron schedule (Azure Function only) |
 
 ### PROJECTS format

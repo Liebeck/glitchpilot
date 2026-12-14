@@ -8,8 +8,11 @@ namespace GlitchPilot.Core.Models;
 /// </summary>
 public sealed class RunRecord
 {
-    public int SchemaVersion { get; set; } = 3;
+    /// <summary>4: adds AppVersion, per-error decisions, AI calls, warnings and email deliveries.</summary>
+    public int SchemaVersion { get; set; } = 4;
     public string RunId { get; set; } = "";
+    /// <summary>Version of GlitchPilot that ran (assembly informational version, includes the commit if known).</summary>
+    public string? AppVersion { get; set; }
     public DateTimeOffset StartedAt { get; set; }
     /// <summary>When all issues of the run were filed (the Copilot sessions start around this time).</summary>
     public DateTimeOffset FiledAt { get; set; }
@@ -34,6 +37,13 @@ public sealed class RunRecord
     /// <summary>Billing of the previous UTC day (final by now) — to evaluate the previous run with complete numbers.</summary>
     public CopilotBillingDay? BillingPreviousDay { get; set; }
 
+    /// <summary>Every Azure OpenAI call of the run: purpose, tokens, duration and the answer.</summary>
+    public List<AiCall> AiCalls { get; set; } = [];
+    /// <summary>Problems that did not stop the run but make its result incomplete (e.g. GlitchTip not readable).</summary>
+    public List<string> Warnings { get; set; } = [];
+    /// <summary>Delivery state of the emails, written when the run is completed (the bodies are not kept).</summary>
+    public List<EmailDelivery>? EmailDeliveries { get; set; }
+
     /// <summary>Rendered triage emails waiting to be sent. Removed from the completed record.</summary>
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
     public List<PendingEmail>? Emails { get; set; }
@@ -45,6 +55,9 @@ public sealed class PendingEmail
     public string Subject { get; set; } = "";
     public string HtmlBody { get; set; } = "";
     public bool Sent { get; set; }
+    public int Attempts { get; set; }
+    public DateTimeOffset? SentAt { get; set; }
+    public string? LastError { get; set; }
 }
 
 public sealed class ProjectRunUsage
@@ -57,8 +70,12 @@ public sealed class ProjectRunUsage
     public int AlreadyKnown { get; set; }
     public int Merged { get; set; }
     public int Dismissed { get; set; }
+    /// <summary>Why the errors could not be read from GlitchTip, if that failed (the run then saw nothing).</summary>
+    public string? FetchError { get; set; }
     /// <summary>GitHub issues filed in this run (each one starts a Copilot session).</summary>
     public List<FiledIssueUsage> Issues { get; set; } = [];
+    /// <summary>The decision for every error of the run, also the dismissed ones.</summary>
+    public List<ErrorDecision> Errors { get; set; } = [];
 }
 
 public sealed class FiledIssueUsage

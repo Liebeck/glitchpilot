@@ -1,3 +1,4 @@
+using System.Reflection;
 using System.Text.Json;
 using GlitchPilot.Core.Configuration;
 using GlitchPilot.Core.Models;
@@ -53,7 +54,10 @@ public sealed class TriagePipeline
             RunId = $"{startedAt:yyyyMMdd-HHmmss}-{Guid.NewGuid().ToString("N")[..6]}",
             StartedAt = startedAt,
             LookbackHours = lookbackHours,
+            AppVersion = AppVersion,
         };
+        using var aiCalls = AiCallLog.Collect(run.AiCalls);
+        _log.LogInformation("Run {RunId}: GlitchPilot {Version}", run.RunId, run.AppVersion);
         // Before any issue is filed (= before Copilot starts), so the report can subtract earlier usage of the day
         await _report.SnapshotBillingAsync(run, ct);
 
@@ -64,6 +68,7 @@ public sealed class TriagePipeline
             new JsonSerializerOptions { PropertyNameCaseInsensitive = true }) ?? [];
 
         var outcomes = new List<TriageOutcome>();
+        var fetchErrors = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
 
         foreach (var monitored in monitoredProjects)
         {
@@ -77,8 +82,24 @@ public sealed class TriagePipeline
                 continue;
             }
 
-            var candidates = await _client.CollectCandidatesAsync(
-                match.Slug, monitored.TargetEnvironment, cutoff, ct);
+            List<TriageCandidate> candidates;
+            try
+            {
+                candidates = await _client.CollectCandidatesAsync(match.Slug, monitored.TargetEnvironment, cutoff, ct);
+            }
+            catch (Exception ex) when (!ct.IsCancellationRequested)
+            {
+                // Not "All clear": the email says that GlitchTip could not be read
+                _log.LogError(ex, "Could not read the errors of {Slug} from GlitchTip", monitored.Slug);
+                var error = $"{ex.GetType().Name}: {ex.Message}";
+                run.Warnings.Add($"{monitored.Slug}: GlitchTip could not be read — {error}");
+                fetchErrors[monitored.Slug] = error;
+                run.Projects.Add(new ProjectRunUsage
+                {
+                    Slug = match.Slug, GitHubOwner = monitored.GitHubOwner, GitHubRepo = monitored.GitHubRepo, FetchError = error,
+                });
+                continue;
+            }
 
             _log.LogInformation("{Slug}/{Env}: {N} candidate(s)",
                 monitored.Slug, monitored.TargetEnvironment, candidates.Count);
@@ -92,9 +113,13 @@ public sealed class TriagePipeline
                 candidate.GitHubRepo = monitored.GitHubRepo;
                 var verdict = await _classifier.EvaluateAsync(candidate, ct);
 
-                _log.LogInformation("  #{Id} [{Priority}/{Type}] {Title}",
+                _log.LogInformation("  #{Id} [{Priority}/{Type}] {Decision} {Title}{Failure}",
                     candidate.ErrorId, verdict.Priority, verdict.ErrorType,
-                    !string.IsNullOrWhiteSpace(verdict.IssueTitle) ? verdict.IssueTitle : candidate.ErrorTitle);
+                    verdict.RequiresAction ? "actionable" : "dismissed",
+                    !string.IsNullOrWhiteSpace(verdict.IssueTitle) ? verdict.IssueTitle : candidate.ErrorTitle,
+                    verdict.ClassificationError is null ? "" : $" (classification failed: {verdict.ClassificationError})");
+                if (verdict.ClassificationError is not null)
+                    run.Warnings.Add($"#{candidate.ErrorId}: classification failed, dismissed by default — {verdict.ClassificationError}");
 
                 projectOutcomes.Add(new TriageOutcome
                 {
@@ -111,7 +136,10 @@ public sealed class TriagePipeline
         }
 
         run.FiledAt = DateTimeOffset.UtcNow;
-        run.Emails = BuildEmails(outcomes, lookbackHours, BuildFileIssueLink(manualFiling));
+        _log.LogInformation("Run {RunId}: {Calls} AI call(s), {In} input / {Out} output tokens, {Warnings} warning(s)",
+            run.RunId, run.AiCalls.Count, run.AiCalls.Sum(c => c.InputTokens ?? 0), run.AiCalls.Sum(c => c.OutputTokens ?? 0),
+            run.Warnings.Count);
+        run.Emails = BuildEmails(outcomes, lookbackHours, BuildFileIssueLink(manualFiling), fetchErrors);
         await DeliverAsync(run, ct);
 
         _log.LogInformation(
@@ -364,10 +392,53 @@ public sealed class TriagePipeline
                 ErrorType = o.Verdict.ErrorType,
             })
             .ToList(),
+        Errors = outcomes.Select(Describe).ToList(),
     };
 
+    internal static ErrorDecision Describe(TriageOutcome o)
+    {
+        var c = o.Candidate;
+        var v = o.Verdict;
+        return new ErrorDecision
+        {
+            ErrorId = c.ErrorId,
+            ErrorTitle = c.ErrorTitle,
+            Source = c.SourceLocation,
+            Endpoint = c.HttpEndpoint,
+            Occurrences = c.Occurrences,
+            FirstSeen = c.DetectedAt,
+            LastSeen = c.LastOccurredAt,
+            Environment = c.Environment,
+            Release = c.AppRelease,
+            RequiresAction = v.RequiresAction,
+            Priority = v.Priority,
+            ErrorType = v.ErrorType,
+            Explanation = v.Explanation,
+            RecommendedAction = v.RecommendedAction,
+            IssueTitle = v.IssueTitle,
+            ClassificationError = v.ClassificationError,
+            Outcome = !v.RequiresAction ? "dismissed"
+                : o.MergedInto is not null ? "merged"
+                : o.DuplicateOf is not null ? "known"
+                : o.GitHubIssueNumber.HasValue ? "filed"
+                : "failed",
+            IssueNumber = o.GitHubIssueNumber,
+            MergedInto = o.MergedInto?.Candidate.ErrorId,
+            MergeReason = o.MergedInto?.MergeReason ?? (o.MergedOutcomes.Count > 0 ? o.MergeReason : null),
+            DuplicateOfNumber = o.DuplicateOf?.Number,
+            DuplicateReason = o.DuplicateOf?.Reason,
+            GitHubError = o.GitHubError,
+        };
+    }
+
+    /// <summary>Assembly informational version, e.g. "1.0.0+3f2c1ab…" when built from a git checkout.</summary>
+    internal static string AppVersion { get; } =
+        typeof(TriagePipeline).Assembly.GetCustomAttribute<AssemblyInformationalVersionAttribute>()?.InformationalVersion
+        ?? typeof(TriagePipeline).Assembly.GetName().Version?.ToString() ?? "unknown";
+
     private static List<PendingEmail> BuildEmails(
-        List<TriageOutcome> outcomes, int lookbackHours, Func<TriageOutcome, string>? fileIssueLink)
+        List<TriageOutcome> outcomes, int lookbackHours, Func<TriageOutcome, string>? fileIssueLink,
+        IReadOnlyDictionary<string, string>? fetchErrors = null)
     {
         var emails = new List<PendingEmail>();
         var byProject = outcomes
@@ -402,6 +473,16 @@ public sealed class TriagePipeline
         foreach (var mp in monitoredProjects)
         {
             if (projectsWithOutcomes.Contains(mp.Slug)) continue;
+            if (fetchErrors is not null && fetchErrors.TryGetValue(mp.Slug, out var fetchError))
+            {
+                emails.Add(new PendingEmail
+                {
+                    ProjectSlug = mp.Slug,
+                    Subject = $"GlitchPilot: GlitchTip could not be read [{mp.Slug}]",
+                    HtmlBody = TriageReportRenderer.RenderFetchFailed(mp.Slug, fetchError),
+                });
+                continue;
+            }
             emails.Add(new PendingEmail
             {
                 ProjectSlug = mp.Slug,

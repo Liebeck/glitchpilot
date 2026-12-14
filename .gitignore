@@ -18,6 +18,9 @@ packages/
 ## Logs
 logs/
 
+## Telemetry exports (contain error texts, never commit)
+glitchpilot-export-*
+
 ## Secrets
 .env
 .env.*

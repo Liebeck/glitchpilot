@@ -115,7 +115,9 @@ public sealed class ErrorClassifier : IErrorClassifier
 
         try
         {
-            var json = await _chat.CompleteAsync(s_systemInstruction, prompt, ct);
+            string json;
+            using (AiCallLog.Purpose($"classify #{candidate.ErrorId}"))
+                json = await _chat.CompleteAsync(s_systemInstruction, prompt, ct);
 
             return JsonSerializer.Deserialize<Verdict>(json, new JsonSerializerOptions
             {
@@ -132,6 +134,7 @@ public sealed class ErrorClassifier : IErrorClassifier
     private static Verdict FallbackVerdict(string reason) => new()
     {
         RequiresAction = false,
+        ClassificationError = reason,
         Explanation = $"Classification unavailable: {reason}",
         IssueTitle = "",
         ProblemDescription = "",

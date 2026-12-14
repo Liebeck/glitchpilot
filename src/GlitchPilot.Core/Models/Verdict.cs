@@ -18,4 +18,8 @@ public class Verdict
 
     // Email notification
     public string EmailSummary { get; set; } = "";
+
+    /// <summary>Set by GlitchPilot (not the AI) when classification failed and this is the fallback verdict.</summary>
+    [System.Text.Json.Serialization.JsonIgnore]
+    public string? ClassificationError { get; set; }
 }

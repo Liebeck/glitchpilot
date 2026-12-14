@@ -41,16 +41,8 @@ public sealed class GlitchTipClient : IGlitchTipClient
         if (since.HasValue)
             endpoint += $"?start={since.Value:yyyy-MM-ddTHH:mm:ss}";
 
-        List<ErrorGroup> groups;
-        try
-        {
-            groups = await _http.GetFromJsonAsync<List<ErrorGroup>>(endpoint, ct) ?? [];
-        }
-        catch (HttpRequestException ex)
-        {
-            _log.LogWarning(ex, "Could not retrieve errors for {Slug}", projectSlug);
-            return [];
-        }
+        // A failure here must not look like a quiet night: the caller reports it instead of "All clear"
+        var groups = await _http.GetFromJsonAsync<List<ErrorGroup>>(endpoint, ct) ?? [];
 
         // Filter in a single LINQ pipeline
         var eligible = groups
